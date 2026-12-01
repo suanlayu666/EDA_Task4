@@ -1,0 +1,222 @@
+/* 作用：同步双DAC和ARR的DMA，并在剩余时间充足时发布成对数据。 */
+#include "bsp_wave_out.h"
+#include "dac.h"
+#include "tim.h"
+#include "screen_delay.h"
+#include <stddef.h>
+#include <string.h>
+
+static uint32_t *output_codes;
+static uint16_t *output_reloads;
+static uint32_t half_size, buffer_size, timer_hz;
+#define PUBLISH_RESERVE_CYCLES 4096U /* 复制一对半区、发布索引和中断退出的余量。 */
+static WaveOutRefill fill_callback;
+static WaveOutPublished publish_callback;
+static uint32_t candidate_codes[WAVE_OUT_HALF_POINTS];
+static uint16_t candidate_reloads[WAVE_OUT_HALF_POINTS];
+static uint32_t half_ticks[2], candidate_ticks;
+static bool candidate_ready;
+static volatile WaveOutStats stats;
+static void CodeHalf(DMA_HandleTypeDef *handle);
+static void CodeFull(DMA_HandleTypeDef *handle);
+static void CodeError(DMA_HandleTypeDef *handle);
+
+bool WaveOut_Init(uint32_t sample_hz, WaveOutClock *clock)
+{
+    if (clock == NULL || sample_hz == 0U) return false;
+    RCC_ClkInitTypeDef clocks;
+    uint32_t latency;
+    HAL_RCC_GetClockConfig(&clocks, &latency);
+    timer_hz = HAL_RCC_GetPCLK1Freq();
+    if (clocks.APB1CLKDivider != RCC_HCLK_DIV1) timer_hz *= 2U;
+    uint32_t ticks = (timer_hz + sample_hz/2U)/sample_hz;
+    if (ticks == 0U || ticks > 65536U) return false;
+    __HAL_TIM_DISABLE(&htim6);
+    __HAL_TIM_DISABLE_DMA(&htim6, TIM_DMA_UPDATE);
+    __HAL_TIM_SET_PRESCALER(&htim6, 0);
+    __HAL_TIM_SET_AUTORELOAD(&htim6, ticks-1U);
+    __HAL_TIM_SET_COUNTER(&htim6, 0);
+    htim6.Instance->EGR = TIM_EGR_UG;
+    __HAL_TIM_CLEAR_FLAG(&htim6, TIM_FLAG_UPDATE);
+    clock->timer_hz = timer_hz;
+    clock->sample_ticks = ticks;
+    stats = (WaveOutStats){0};
+    return true;
+} /* WaveOut_Init：仅启动前设置PSC=0，运行中由DMA更新ARR预装载值。 */
+
+static void ArrError(DMA_HandleTypeDef *handle)
+{
+    (void)handle;
+    ++stats.arr_errors;
+} /* ArrError：记录ARR DMA错误，不等待、不绘图。 */
+
+__attribute__((optimize("O2")))
+static uint32_t SumTicks(const uint16_t *values, uint32_t count)
+{
+    uint32_t sum = count;
+    for (uint32_t i = 0; i < count; ++i) sum += values[i];
+    return sum;
+} /* SumTicks：以Σ(ARR+1)计算这一段的播放时间。 */
+
+bool WaveOut_Start(uint32_t *codes, uint16_t *reloads, uint32_t count,
+                   WaveOutRefill refill, WaveOutPublished published)
+{
+    DMA_HandleTypeDef *arr_dma = htim6.hdma[TIM_DMA_ID_UPDATE];
+    if (codes == NULL || reloads == NULL || refill == NULL || arr_dma == NULL ||
+        timer_hz == 0U || count != 2U*WAVE_OUT_HALF_POINTS || published == NULL) return false;
+    output_codes = codes;
+    output_reloads = reloads;
+    buffer_size = count;
+    half_size = count/2U;
+    fill_callback = refill;
+    publish_callback = published;
+    candidate_ready = false;
+    half_ticks[0] = SumTicks(reloads, half_size);
+    half_ticks[1] = SumTicks(reloads+half_size, half_size);
+    /* ARR预装载和DAC的DHR都提前一项生效：同一个DMA下标存下一对数据。
+     * UG必须在开启DAC和DMA前执行，避免额外触发导致两个数组错位。 */
+    __HAL_TIM_SET_AUTORELOAD(&htim6, reloads[0]);
+    __HAL_TIM_SET_COUNTER(&htim6, 0);
+    htim6.Instance->EGR = TIM_EGR_UG;
+    __HAL_TIM_CLEAR_FLAG(&htim6, TIM_FLAG_UPDATE);
+    hdac.Instance->DHR12RD = codes[0]; /* 启动前预装CH1低12位、CH2高16位起12位。 */
+    arr_dma->XferErrorCallback = ArrError;
+    if (HAL_DMA_Start(arr_dma, (uint32_t)reloads,
+                      (uint32_t)&htim6.Instance->ARR, count) != HAL_OK) return false;
+    /* ARR流只开错误中断；正常半区重填统一由DAC DMA中断调度。 */
+    __HAL_DMA_ENABLE_IT(arr_dma, DMA_IT_TE | DMA_IT_DME);
+    /* FE位在FCR，其余错误位在CR，HAL宏要求分开配置。 */
+    __HAL_DMA_ENABLE_IT(arr_dma, DMA_IT_FE);
+    DMA_HandleTypeDef *code_dma = hdac.DMA_Handle1;
+    code_dma->XferHalfCpltCallback = CodeHalf;
+    code_dma->XferCpltCallback = CodeFull;
+    code_dma->XferErrorCallback = CodeError;
+    if (HAL_DMA_Start_IT(code_dma, (uint32_t)codes,
+                         (uint32_t)&hdac.Instance->DHR12RD, count) != HAL_OK) {
+        HAL_DMA_Abort(arr_dma);
+        return false;
+    }
+    /* 两个输出同时触发，只使用CH1的DMA请求搬一对码，不启用DMAEN2。 */
+    SET_BIT(hdac.Instance->CR, DAC_CR_DMAEN1);
+    CLEAR_BIT(hdac.Instance->CR, DAC_CR_DMAEN2);
+    if (HAL_DAC_Start(&hdac, DAC_CHANNEL_1) != HAL_OK ||
+        HAL_DAC_Start(&hdac, DAC_CHANNEL_2) != HAL_OK) {
+        HAL_DAC_Stop(&hdac, DAC_CHANNEL_1);HAL_DAC_Stop(&hdac, DAC_CHANNEL_2);
+        CLEAR_BIT(hdac.Instance->CR, DAC_CR_DMAEN1);
+        HAL_DMA_Abort(code_dma);HAL_DMA_Abort(arr_dma);
+        return false;
+    }
+    Screen_DelayUs(10); /* 仅上电等待DAC稳定，不在输出中断中等待。 */
+    __HAL_TIM_ENABLE_DMA(&htim6, TIM_DMA_UPDATE);
+    if (HAL_TIM_Base_Start(&htim6) != HAL_OK) {
+        __HAL_TIM_DISABLE_DMA(&htim6, TIM_DMA_UPDATE);
+        HAL_DAC_Stop(&hdac, DAC_CHANNEL_1);HAL_DAC_Stop(&hdac, DAC_CHANNEL_2);
+        CLEAR_BIT(hdac.Instance->CR, DAC_CR_DMAEN1);
+        HAL_DMA_Abort(code_dma);
+        HAL_DMA_Abort(arr_dma);
+        return false;
+    }
+    return true;
+} /* WaveOut_Start：两个DMA从同一下标启动，预装首对数据只在开机重复一次。 */
+
+__attribute__((optimize("O2")))
+static bool GetWindow(uint32_t half, uint32_t *ticks)
+{
+    uint32_t codes_left = __HAL_DMA_GET_COUNTER(hdac.DMA_Handle1);
+    uint32_t arr_left = __HAL_DMA_GET_COUNTER(htim6.hdma[TIM_DMA_ID_UPDATE]);
+    uint32_t gap = codes_left > arr_left ? codes_left-arr_left : arr_left-codes_left;
+    if (gap > 1U && gap < buffer_size-1U) {
+        ++stats.sync_errors;
+        return false;
+    }
+    uint32_t minimum = half == 0U ? 1U : half_size+1U;
+    uint32_t maximum = half == 0U ? half_size : buffer_size;
+    if (codes_left < minimum || codes_left > maximum ||
+        arr_left < minimum || arr_left > maximum) return false;
+    uint32_t left = codes_left < arr_left ? codes_left : arr_left;
+    uint32_t active = half^1U;
+    uint32_t offset = active*half_size;
+    uint32_t consumed = maximum-left+1U;
+    if (consumed >= half_size-1U) return false;
+
+    /* 活动半区总时长减掉已读和可能在途的部分，保守估计剩余时间。 */
+    uint32_t used = SumTicks(output_reloads+offset, consumed);
+    *ticks = half_ticks[active] - used - (output_reloads[offset+half_size-1U]+1U);
+    return true;
+} /* GetWindow：两路DMA均离开目标半区时，返回保守的发布窗口。 */
+
+__attribute__((optimize("O2")))
+static void RefillHalf(uint32_t half)
+{
+    uint32_t start = DWT->CYCCNT;
+    uint32_t ticks;
+    if (!GetWindow(half, &ticks)) {
+        ++stats.late_count;
+        return;
+    }
+    if (!candidate_ready) {
+        fill_callback(candidate_codes, candidate_reloads, half_size);
+        candidate_ticks = SumTicks(candidate_reloads, half_size);
+        candidate_ready = true;
+    }
+
+    /* 生成在临时数组中进行。若错过截止时间，保留结果供下次安全发布。 */
+    uint32_t remaining;
+    bool safe = GetWindow(half, &remaining);
+    uint32_t elapsed = DWT->CYCCNT-start;
+    if (!safe || (uint64_t)(elapsed+PUBLISH_RESERVE_CYCLES)*timer_hz >=
+                 (uint64_t)ticks*SystemCoreClock ||
+                 (uint64_t)PUBLISH_RESERVE_CYCLES*timer_hz >= (uint64_t)remaining*SystemCoreClock) {
+        if (elapsed > stats.max_fill_cycles) stats.max_fill_cycles = elapsed;
+        ++stats.late_count;
+        return;
+    }
+    uint32_t offset = half*half_size;
+    memcpy(output_codes+offset, candidate_codes, sizeof candidate_codes);
+    memcpy(output_reloads+offset, candidate_reloads, sizeof candidate_reloads);
+    __DMB();
+    half_ticks[half] = candidate_ticks;
+    publish_callback(half);
+    candidate_ready = false;
+    uint32_t cycles = DWT->CYCCNT-start;
+    if (cycles > stats.max_fill_cycles) stats.max_fill_cycles = cycles;
+} /* RefillHalf：当前窗口足够才发布，历史最大耗时只用于诊断。 */
+
+static void CodeHalf(DMA_HandleTypeDef *handle)
+{
+    if (handle == hdac.DMA_Handle1) RefillHalf(0);
+} /* 半传输：成对重填前半区的电压码和ARR。 */
+
+static void CodeFull(DMA_HandleTypeDef *handle)
+{
+    if (handle == hdac.DMA_Handle1) RefillHalf(1);
+} /* 全传输：成对重填后半区，保持两路DMA下标一致。 */
+
+static void CodeError(DMA_HandleTypeDef *handle)
+{
+    if (handle == hdac.DMA_Handle1) ++stats.dma_errors;
+} /* DAC DMA错误：记录异常，供开发验收检查。 */
+
+bool WaveOut_GetPlayback(uint32_t *index, uint32_t *ticks)
+{
+    if (!buffer_size || !index || !ticks) return false;
+    uint32_t before = __HAL_DMA_GET_COUNTER(hdac.DMA_Handle1);
+    uint32_t elapsed = htim6.Instance->CNT;
+    uint32_t after = __HAL_DMA_GET_COUNTER(hdac.DMA_Handle1);
+    /* CNT刚回零时DAC请求可能尚未送达，此时留给调用者下一次重读。 */
+    if (elapsed < 8U || !after || before != after || after > buffer_size) return false;
+    uint32_t next = buffer_size - after;
+    /* DMA读走的最后一项仍在DHR/ARR预装载中，再前一项才正在输出。 */
+    *index = (next + buffer_size - 2U) % buffer_size;
+    *ticks = elapsed;
+    return true;
+} /* WaveOut_GetPlayback：结合NDTR和CNT推算当前播放位置。 */
+
+void WaveOut_GetStats(WaveOutStats *out)
+{
+    uint32_t mask = __get_PRIMASK();
+    __disable_irq();
+    *out = stats;
+    __set_PRIMASK(mask);
+    out->dac_underrun = (hdac.Instance->SR & (DAC_SR_DMAUDR1 | DAC_SR_DMAUDR2)) != 0U;
+} /* WaveOut_GetStats：读取内部诊断，不向参数页面添加调试内容。 */
