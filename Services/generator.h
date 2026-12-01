@@ -3,7 +3,6 @@
 #define FOURTH_TASK_GENERATOR_H
 #include "signal_timing.h"
 #include "sweep.h"
-#include "bsp_wave_out.h"
 #define GENERATOR_CHANNELS 2U
 #define GENERATOR_MIN_HZ 1.0f
 #define GENERATOR_MAX_HZ 200000.0f
@@ -25,7 +24,6 @@ typedef struct {
     GeneratorParams params;
     bool limited[GENERATOR_CHANNELS], running;
     float digital_hz, digital_phase, digital_duty[GENERATOR_CHANNELS];
-    WaveOutStats stats;
 } GeneratorStatus;
 typedef enum { SWEEP_IDLE, SWEEP_PENDING, SWEEP_RUNNING, SWEEP_DONE, SWEEP_STOPPED } SweepState;
 typedef struct {

@@ -4,7 +4,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define WAVE_TABLE_BITS 10U
+#define WAVE_TABLE_BITS 8U
 #define WAVE_TABLE_SIZE (1U << WAVE_TABLE_BITS)
 
 typedef enum {
@@ -14,22 +14,17 @@ typedef enum {
 typedef struct {
     WaveType type;
     uint16_t low, high;
-    uint32_t duty_phase;
     uint16_t table[WAVE_TABLE_SIZE];
 } WaveShape;
 
 bool WaveShape_Build(WaveShape *wave, WaveType type, float vpp,
-                     float offset, float duty, float vref); /* 按当前参数生成码表。 */
+                     float offset, float vref); /* 按当前参数生成码表。 */
 const char *WaveShape_Name(WaveType type); /* 获取波形名称。 */
 
-/* 强制内联，避免Debug的O0设置给逐点取样增加函数调用开销。 */
+/* 非方波取样。方波按时序计划直接选择高、低码。 */
 static inline __attribute__((always_inline))
 uint16_t WaveShape_Code(const WaveShape *wave, uint32_t phase)
 {
-    if (wave->type == WAVE_SQUARE) {
-        /* D=高电平时间/周期；直接比较32位相位，边沿不插值。 */
-        return phase < wave->duty_phase ? wave->high : wave->low;
-    }
     if (wave->type == WAVE_SAWTOOTH) {
         /* y=low+(high-low)*P/2^32，回绕时单步回落，不跨边沿插值。 */
         return wave->low + (uint16_t)(((uint64_t)(wave->high - wave->low) * phase) >> 32);
@@ -40,7 +35,7 @@ uint16_t WaveShape_Code(const WaveShape *wave, uint32_t phase)
     int32_t b = wave->table[(i + 1U) & (WAVE_TABLE_SIZE - 1U)];
     /* 正弦、三角线性插值：y=a+(b-a)*小数相位，减少低频查表台阶。 */
     return (uint16_t)(a + (b - a) * (int32_t)fraction / 65536);
-} /* WaveShape_Code：返回一个相位的DAC码，方波和锯齿回落保持单步。 */
+} /* WaveShape_Code：返回一个相位的DAC码，锯齿回落保持单步。 */
 
 void WaveShape_Pack(uint32_t *table, const WaveShape wave[2], uint32_t shift); /* 生成同相位轴的双路表。 */
 static inline __attribute__((always_inline))

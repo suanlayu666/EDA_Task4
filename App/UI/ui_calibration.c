@@ -12,7 +12,6 @@ static TouchRawPoint latest;
 static unsigned point_index;
 static bool have_sample;
 static bool previous_down;
-static bool saved;
 static uint32_t last_scan_ms;
 static uint32_t last_activity_ms;
 static uint32_t notice_ms;
@@ -98,18 +97,12 @@ static void Restart(uint32_t now_ms, bool retry)
 
 void UICalibration_Begin(uint32_t now_ms)
 {
-    saved = false;
     Restart(now_ms, false);
 }
 
 bool UICalibration_IsActive(void)
 {
     return state != CAL_IDLE;
-}
-
-bool UICalibration_WasSaved(void)
-{
-    return saved;
 }
 
 bool UICalibration_Process(uint32_t now_ms)
@@ -127,7 +120,7 @@ bool UICalibration_Process(uint32_t now_ms)
     if (state == CAL_SAVE) {
         TouchSaveState result = Touch_SaveProcess(now_ms);
         if (result == TOUCH_SAVE_DONE || result == TOUCH_SAVE_ERROR) {
-            saved = result == TOUCH_SAVE_DONE;
+            bool saved = result == TOUCH_SAVE_DONE;
             LCD_Fill(0, 96, lcddev.width - 1U, 140, WHITE);
             Text(100, saved ? "Calibration saved." : "EEPROM error: RAM only.",
                  saved ? BLUE : RED);

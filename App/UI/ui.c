@@ -2,6 +2,7 @@
 #include "ui.h"
 #include "ui_calibration.h"
 #include "generator.h"
+#include "bsp_wave_out.h"
 #include "self_test.h"
 #include "lcd.h"
 #include "screen_config.h"
@@ -32,6 +33,10 @@ static uint32_t scan_ms;
 static unsigned active_channel, shown_channel;
 static GeneratorStatus shown;
 static bool home_error, frequency_khz, test_page;
+static enum {
+    OUTPUT_STATUS_OK, OUTPUT_STATUS_STOPPED, OUTPUT_STATUS_LATE,
+    OUTPUT_STATUS_SYNC, OUTPUT_STATUS_DMA, OUTPUT_STATUS_UNDERRUN
+} output_status_shown;
 static SelfTestState displayed_test_state;
 
 typedef enum {
@@ -142,6 +147,30 @@ static void DrawValue(uint16_t x, uint16_t y, uint16_t w, const char *name,
     Button(x, y, w, PARAM_HEIGHT, line, false);
 } /* DrawValue：带单位显示生效参数，非方波占空比显示为横线。 */
 
+static void DrawOutputStatus(bool running, bool full)
+{
+    WaveOutStats stats;
+    WaveOut_GetStats(&stats);
+    static const char *const messages[] = {
+        [OUTPUT_STATUS_STOPPED] = "Output stopped",
+        [OUTPUT_STATUS_LATE] = "Output refill late",
+        [OUTPUT_STATUS_SYNC] = "Output DMA out of sync",
+        [OUTPUT_STATUS_DMA] = "Output DMA transfer error",
+        [OUTPUT_STATUS_UNDERRUN] = "DAC DMA underrun",
+    };
+    unsigned status = OUTPUT_STATUS_OK;
+    if (!running) status = OUTPUT_STATUS_STOPPED;
+    else if (stats.dac_underrun) status = OUTPUT_STATUS_UNDERRUN;
+    else if (stats.dma_errors || stats.arr_errors) status = OUTPUT_STATUS_DMA;
+    else if (stats.sync_errors) status = OUTPUT_STATUS_SYNC;
+    else if (stats.late_count) status = OUTPUT_STATUS_LATE;
+
+    if (!full && (home_error || status == output_status_shown)) return;
+    LCD_Fill(8, 300, lcddev.width-9U, 318, WHITE);
+    if (messages[status]) Label(8, 300, messages[status], RED);
+    output_status_shown = status;
+}
+
 static void DrawHome(bool full)
 {
     GeneratorStatus s;
@@ -181,12 +210,13 @@ static void DrawHome(bool full)
                    w,WAVE_HEIGHT,WaveShape_Name((WaveType)i),i==(unsigned)current);
     if (full || s.params.hz!=shown.params.hz)
         DrawValue(12, PARAM_TOP, lcddev.width-24U, "Freq", s.params.hz, " Hz", true);
-    if (full || s.params.phase_deg!=shown.params.phase_deg)
-        DrawValue(12, PARAM_TOP+PARAM_STEP, lcddev.width-24U, "Phase", s.params.phase_deg, " deg", true);
-    if (!full && home_error) LCD_Fill(8,300,lcddev.width-9U,318,WHITE);
+    if (full || s.digital_phase != shown.digital_phase)
+        DrawValue(12, PARAM_TOP+PARAM_STEP, lcddev.width-24U, "Phase", s.digital_phase, " deg", true);
+    bool redraw_status = full || home_error;
+    home_error = false;
+    DrawOutputStatus(s.running, redraw_status);
     shown=s;
     shown_channel=active_channel;
-    home_error=false;
     editing=GENERATOR_WAVE;
     previous_down=false;
     have_position=false;
@@ -354,6 +384,7 @@ static void DrawTest(bool full)
                 snprintf(error, sizeof error, "%u.%u", tenths/10U, tenths%10U);
             }
             Label(200, y, error, row->failed ? RED : BLACK);
+            if (row->failed) Label(232, y, "!", RED);
         } else Label(200, y, "--", BLACK);
     }
     Label(8, 190, states[result->state],
@@ -516,7 +547,7 @@ static void HandleClick(void)
         return;
     }
     if (editing != GENERATOR_WAVE || sweep_edit != SWEEP_EDIT_NONE) {
-        if (sweep_edit == SWEEP_EDIT_NONE && editing == GENERATOR_FREQUENCY && !input[0] &&
+        if (sweep_edit == SWEEP_EDIT_NONE && editing == GENERATOR_FREQUENCY &&
             Inside(8, 4, lcddev.width-17U, 22)) {
             frequency_khz=!frequency_khz;
             DrawKeyboardHeader();
@@ -592,6 +623,7 @@ void UI_Process(uint32_t now_ms)
                 DrawValue(12, PARAM_TOP, lcddev.width-24U, "Freq", status.hz, " Hz", true);
                 shown.params.hz = status.hz;
             }
+            DrawOutputStatus(shown.running, false);
         }
     }
     if ((uint32_t)(now_ms-scan_ms) < SCREEN_TOUCH_PERIOD_MS) return;

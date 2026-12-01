@@ -1,4 +1,4 @@
-/* 作用：用 TIM2 触发 ADC1，DMA2 将 PB1 电压码写入 SRAM。 */
+/* 作用：用 TIM2 触发 ADC1，DMA2 将 PA6 电压码写入 SRAM。 */
 #include "bsp_adc_capture.h"
 #include "adc.h"
 #include "tim.h"

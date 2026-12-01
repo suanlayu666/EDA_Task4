@@ -1,5 +1,6 @@
 /* 作用：统一时间轴生成双路打包电压和ARR，不重启硬件地更新频率及相位。 */
 #include "generator.h"
+#include "bsp_wave_out.h"
 #include "main.h"
 #include <math.h>
 
@@ -8,15 +9,17 @@
 #define DEFAULT_OFFSET_V 1.65f
 #define DEFAULT_DUTY_PERCENT 50.0f
 #define REFERENCE_VOLTAGE_V 3.3f
-#define OUTPUT_MIN_V 0.1f
-#define OUTPUT_MAX_V 3.2f
-#define SAMPLE_RATE_HZ 2000000U
-#define CYCLE_TABLE_MIN_HZ 50000U
-#define CYCLE_TABLE_CAPACITY 48U
+/* 片内输出缓冲开启时，DAC有效摆幅约为 0.2 V 到 VDDA-0.2 V。 */
+#define OUTPUT_MIN_V 0.2f
+#define OUTPUT_MAX_V (REFERENCE_VOLTAGE_V - 0.2f)
+#define CYCLE_TABLE_MIN_HZ 10000U
+/* 本板 TIM6 最高 84 MHz，按 10 kHz 周期和最短触发间隔预留整张表。 */
+#define CYCLE_TABLE_CAPACITY (84000000U / CYCLE_TABLE_MIN_HZ / SIGNAL_MIN_TICKS)
 #define MANUAL_LOW_SAMPLE_HZ 500000U
 #define HALF_BUFFER_POINTS WAVE_OUT_HALF_POINTS
 #define SWEEP_MIN_SAMPLE_HZ 500000U
-#define SWEEP_POINTS_PER_CYCLE 10U
+#define SWEEP_POINTS_PER_CYCLE 8U
+#define SWEEP_ENTRY_SAMPLE_HZ 1000000U
 #define MAX_HOLD_US 100U
 #define TRANSITION_POINTS 32U
 
@@ -39,17 +42,15 @@ static WavePlan plans[2];
 static volatile unsigned selected;
 _Alignas(4) static uint32_t dma_buffer[2U*HALF_BUFFER_POINTS];
 _Alignas(4) static uint16_t arr_buffer[2U*HALF_BUFFER_POINTS];
-static WaveOutClock clock_info;
-static uint32_t position, current_period;
+static uint32_t timer_hz;
 static bool running;
-static WaveType current_type[2];
-static uint16_t last_code[2], transition_start[2];
-static uint32_t transition_index[2];
 
-typedef enum { OUTPUT_MANUAL, OUTPUT_SWEEP, OUTPUT_START_SWEEP } OutputMode;
+typedef enum {
+    OUTPUT_MANUAL, OUTPUT_PREPARE_SWEEP, OUTPUT_START_SWEEP, OUTPUT_SWEEP
+} OutputMode;
 typedef struct {
     uint32_t id, serial;
-    uint64_t start, end;
+    uint64_t start;
     uint64_t tail[2]; /* 重填后，旧半区最后两项仍可能在DAC/ARR流水线中。 */
     uint32_t tail_ticks[2];
 } SweepMark;
@@ -59,12 +60,23 @@ static volatile bool stop_requested;
 static SweepPlan sweep_plan;
 static uint32_t sweep_id, phase_shift, duty_phase[2], phase_edges[4], edge_count;
 static float sweep_rate_scale;
-static uint64_t sweep_phase, generated_ticks, knot_end, stopped_at;
-static int64_t rate, slope;
-static float held_hz;
-static bool sweep_rendered, stopped;
+/* 只在成对半区提交成功后保留生成进度。 */
+typedef struct {
+    uint64_t sweep_phase, generated_ticks, knot_end, stopped_at;
+    int64_t rate, slope;
+    float held_hz;
+    uint32_t position, current_period;
+    WaveType current_type[2];
+    uint16_t last_code[2], transition_start[2];
+    uint32_t transition_index[2];
+    bool sweep_rendered, stopped;
+} RenderCursor;
+
+static RenderCursor cursor, before_fill;
+static OutputMode mode_before_fill;
 static SweepMark marks[2], old_marks[2], staged_mark;
 static uint32_t sweep_sample_ticks;
+static ManualCycle sweep_entry_cycle;
 static volatile uint32_t revision;
 
 #define PHASE_MASK (SWEEP_PHASE_SCALE - 1U)
@@ -78,18 +90,18 @@ uint64_t PhaseDelta(int64_t current, int64_t change, uint32_t ticks)
 
 static void BeginKnot(void)
 {
-    float start = held_hz;
-    float end = held_hz;
-    knot_end = UINT64_MAX;
-    if (!stopped && generated_ticks < sweep_plan.duration_ticks) {
-        start = Sweep_Frequency(&sweep_plan, generated_ticks);
-        knot_end = Sweep_NextKnot(&sweep_plan, generated_ticks);
+    float start = cursor.held_hz;
+    float end = cursor.held_hz;
+    cursor.knot_end = UINT64_MAX;
+    if (!cursor.stopped && cursor.generated_ticks < sweep_plan.duration_ticks) {
+        start = Sweep_Frequency(&sweep_plan, cursor.generated_ticks);
+        cursor.knot_end = Sweep_NextKnot(&sweep_plan, cursor.generated_ticks);
         /* 阶梯档位内部保持常数，换档处不做频率插值。 */
-        end = sweep_plan.config.mode == SWEEP_STEP ? start : Sweep_Frequency(&sweep_plan, knot_end);
+        end = sweep_plan.config.mode == SWEEP_STEP ? start : Sweep_Frequency(&sweep_plan, cursor.knot_end);
     }
-    rate = (int64_t)(start*sweep_rate_scale + 0.5f);
-    slope = end == start ? 0 : (int64_t)roundf((end-start)*sweep_rate_scale /
-                                              (float)(knot_end-generated_ticks));
+    cursor.rate = (int64_t)(start*sweep_rate_scale + 0.5f);
+    cursor.slope = end == start ? 0 : (int64_t)roundf((end-start)*sweep_rate_scale /
+                                              (float)(cursor.knot_end-cursor.generated_ticks));
 } /* BeginKnot：只在曲线端点或换档处计算频率，不在逐点路径调用expf。 */
 
 static inline __attribute__((always_inline))
@@ -98,14 +110,14 @@ uint32_t EdgeDelay(uint64_t distance, uint64_t advance, uint32_t limit)
     if (distance > advance) return limit;
     /* 求 r·t+α·t²/2=相位距离。使用稳定的正根形式，避免相近数相减。 */
     float d = (float)distance;
-    float r = (float)rate;
+    float r = (float)cursor.rate;
     float ticks = d/r;
-    if (slope) {
-        float discriminant = r*r+2.0f*(float)slope*d;
+    if (cursor.slope) {
+        float discriminant = r*r+2.0f*(float)cursor.slope*d;
         ticks = 2.0f*d/(r + sqrtf(discriminant > 0 ? discriminant : 0));
     }
     uint32_t n = (uint32_t)ticks;
-    if (PhaseDelta(rate, slope, n) < distance) ++n;
+    if (PhaseDelta(cursor.rate, cursor.slope, n) < distance) ++n;
     if (n < SIGNAL_MIN_TICKS) n = SIGNAL_MIN_TICKS;
     if (n > limit) n = limit;
     return n;
@@ -126,8 +138,8 @@ __attribute__((optimize("O2","no-math-errno")))
 static void FillSweep(const WavePlan *plan, uint32_t *codes, uint16_t *reloads, uint32_t count)
 {
     uint32_t step = plan->smooth ? sweep_sample_ticks :
-                    clock_info.timer_hz/1000000U*MAX_HOLD_US;
-    uint64_t phase = sweep_phase;
+                    timer_hz/1000000U*MAX_HOLD_US;
+    uint64_t phase = cursor.sweep_phase;
     unsigned edge = 0;
     if (edge_count) {
         while (edge < edge_count && ((uint64_t)phase_edges[edge] << 16) <= phase) ++edge;
@@ -135,8 +147,8 @@ static void FillSweep(const WavePlan *plan, uint32_t *codes, uint16_t *reloads, 
     }
     uint64_t distance = edge_count ? (((uint64_t)phase_edges[edge] << 16) - phase) & PHASE_MASK : 0;
     for (uint32_t i = 0; i < count;) {
-        if (generated_ticks >= knot_end) BeginKnot();
-        uint64_t left = knot_end - generated_ticks;
+        if (cursor.generated_ticks >= cursor.knot_end) BeginKnot();
+        uint64_t left = cursor.knot_end - cursor.generated_ticks;
         uint32_t ticks = left < step ? (uint32_t)left : step;
         if (ticks < SIGNAL_MIN_TICKS) ticks = SIGNAL_MIN_TICKS;
         else if (left > ticks && left - ticks < SIGNAL_MIN_TICKS) ticks = (uint32_t)left;
@@ -145,8 +157,8 @@ static void FillSweep(const WavePlan *plan, uint32_t *codes, uint16_t *reloads, 
         if (!edge_count && ticks == step && left >= step) {
             uint32_t batch = count-i;
             if (left < (uint64_t)batch*step) batch = (uint32_t)left/step;
-            int64_t delta = (int64_t)PhaseDelta(rate, slope, step);
-            int64_t increment = slope*step*step;
+            int64_t delta = (int64_t)PhaseDelta(cursor.rate, cursor.slope, step);
+            int64_t increment = cursor.slope*step*step;
             uint64_t raw = phase;
             uint32_t end = i+batch;
             if (plan->paired) {
@@ -166,8 +178,8 @@ static void FillSweep(const WavePlan *plan, uint32_t *codes, uint16_t *reloads, 
                 }
             }
             phase = raw & PHASE_MASK;
-            generated_ticks += (uint64_t)batch*step;
-            rate += slope*batch*step;
+            cursor.generated_ticks += (uint64_t)batch*step;
+            cursor.rate += cursor.slope*batch*step;
             continue;
         }
         uint64_t advance;
@@ -176,23 +188,23 @@ static void FillSweep(const WavePlan *plan, uint32_t *codes, uint16_t *reloads, 
             /* 间隔不可再短时，跨边界分两段积分，保持相位和档位时间。 */
             uint32_t before = (uint32_t)left;
             apply = ticks-before;
-            advance = PhaseDelta(rate, slope, before);
-            generated_ticks += before;
+            advance = PhaseDelta(cursor.rate, cursor.slope, before);
+            cursor.generated_ticks += before;
             BeginKnot();
-            advance += PhaseDelta(rate, slope, apply);
+            advance += PhaseDelta(cursor.rate, cursor.slope, apply);
         } else {
-            advance = PhaseDelta(rate, slope, ticks);
+            advance = PhaseDelta(cursor.rate, cursor.slope, ticks);
             if (edge_count && distance <= advance) {
                 ticks = EdgeDelay(distance, advance, ticks);
                 apply = ticks;
-                advance = PhaseDelta(rate, slope, ticks);
+                advance = PhaseDelta(cursor.rate, cursor.slope, ticks);
             }
         }
         codes[i] = SweepCode(plan, (uint32_t)(phase >> 16));
         reloads[i++] = (uint16_t)(ticks-1U);
         phase = (phase+advance) & PHASE_MASK;
-        generated_ticks += apply;
-        rate += slope*apply;
+        cursor.generated_ticks += apply;
+        cursor.rate += cursor.slope*apply;
         if (edge_count) {
             if (distance > advance) distance -= advance;
             else {
@@ -206,7 +218,7 @@ static void FillSweep(const WavePlan *plan, uint32_t *codes, uint16_t *reloads, 
             }
         }
     }
-    sweep_phase = phase;
+    cursor.sweep_phase = phase;
 } /* FillSweep：沿真实ARR时间累加相位，分批复用双路电压码表。 */
 
 static bool ReadPlayback(uint64_t *elapsed)
@@ -251,9 +263,9 @@ void Generator_GetSweepStatus(SweepStatus *out)
     if (!ReadPlayback(&elapsed)) return;
     uint32_t mask = __get_PRIMASK();
     __disable_irq();
-    bool frozen = stopped;
-    uint64_t stop_tick = stopped_at;
-    float freeze_hz = held_hz;
+    bool frozen = cursor.stopped;
+    uint64_t stop_tick = cursor.stopped_at;
+    float freeze_hz = cursor.held_hz;
     __set_PRIMASK(mask);
     if (frozen && elapsed >= stop_tick) {
         elapsed = stop_tick;
@@ -270,23 +282,32 @@ void Generator_GetSweepStatus(SweepStatus *out)
     out->progress = (uint16_t)(elapsed*1000U/sweep_plan.duration_ticks);
 } /* Generator_GetSweepStatus：只按已播放的时间显示频率和进度。 */
 
+static bool BuildManualCycle(const WavePlan *plan, ManualCycle *cycle, uint32_t min_ticks);
+
 GeneratorResult Generator_SweepStart(const SweepConfig *config)
 {
     SweepStatus status;
     Generator_GetSweepStatus(&status);
     if (status.state == SWEEP_PENDING || status.state == SWEEP_RUNNING) return GENERATOR_SWEEP_BUSY;
     SweepPlan next;
-    if (!running || !Sweep_Build(&next, config, clock_info.timer_hz)) return GENERATOR_INVALID;
+    if (!running || !Sweep_Build(&next, config, timer_hz)) return GENERATOR_INVALID;
     const WavePlan *plan = &plans[selected];
     WaveType type[2] = {plan->params.channel[0].type, plan->params.channel[1].type};
     float duty[2] = {plan->params.channel[0].duty, plan->params.channel[1].duty};
     SignalTiming timing;
     /* 在最高频率校验并固定归一化方波边沿。其它频率的周期更长。 */
     float max_hz = fmaxf(config->start_hz, config->end_hz);
-    uint32_t shortest_period = (uint32_t)(clock_info.timer_hz/(double)max_hz);
-    float check_hz = clock_info.timer_hz/(float)shortest_period;
-    if (!SignalTiming_Build(&timing, clock_info.timer_hz, check_hz,
+    uint32_t shortest_period = (uint32_t)(timer_hz/(double)max_hz);
+    float check_hz = timer_hz/(float)shortest_period;
+    if (!SignalTiming_Build(&timing, timer_hz, check_hz,
                             plan->params.phase_deg, type, duty)) return GENERATOR_TIMING_LIMIT;
+    /* 先播一个同频周期表半区，为首个 DDS 半区留下足够的生成时间。 */
+    bool bridge = output_mode == OUTPUT_MANUAL && plan->smooth && plan->cycle.count &&
+                  (uint64_t)plan->cycle.count*timer_hz >
+                  (uint64_t)SWEEP_ENTRY_SAMPLE_HZ*plan->timing.period;
+    uint32_t entry_ticks = (timer_hz + SWEEP_ENTRY_SAMPLE_HZ - 1U)/SWEEP_ENTRY_SAMPLE_HZ;
+    if (bridge && !BuildManualCycle(plan, &sweep_entry_cycle, entry_ticks))
+        return GENERATOR_TIMING_LIMIT;
     /* IRQ保持使用旧扫频配置，直到下一次安全重填才采用新配置。 */
     uint32_t edges[4];
     for (unsigned i = 0; i < timing.count; ++i)
@@ -299,8 +320,7 @@ GeneratorResult Generator_SweepStart(const SweepConfig *config)
     /* 低频扫频使用较长采样间隔，缩短单位时间内的DMA重填工作。 */
     uint32_t target = (uint32_t)ceilf(max_hz*SWEEP_POINTS_PER_CYCLE);
     if (target < SWEEP_MIN_SAMPLE_HZ) target = SWEEP_MIN_SAMPLE_HZ;
-    uint32_t ticks = clock_info.timer_hz/target;
-    if (ticks < clock_info.sample_ticks) ticks = clock_info.sample_ticks;
+    uint32_t ticks = timer_hz/target;
     uint32_t mask = __get_PRIMASK();
     __disable_irq();
     ++sweep_id;
@@ -313,7 +333,7 @@ GeneratorResult Generator_SweepStart(const SweepConfig *config)
     for (unsigned i = 0; i < edge_count; ++i) phase_edges[i] = edges[i];
     stop_requested = false;
     __DMB();
-    output_mode = OUTPUT_START_SWEEP;
+    output_mode = bridge ? OUTPUT_PREPARE_SWEEP : OUTPUT_START_SWEEP;
     __set_PRIMASK(mask);
     return GENERATOR_OK;
 } /* Generator_SweepStart：校验边沿并排队，输出流始终保持运行。 */
@@ -344,12 +364,37 @@ uint32_t ManualCode(const WavePlan *plan, uint32_t p)
     return ch1 | (ch2<<16);
 } /* ManualCode：按共同周期位置生成双路打包码。 */
 
-static bool BuildManualCycle(WavePlan *plan)
+static void FitSawtoothRange(ManualCycle *cycle, const WaveShape *wave, uint32_t shift)
+{
+    const uint32_t dac_mask = 0x0FFFU;
+    uint32_t minimum = dac_mask;
+    uint32_t maximum = 0;
+    for (uint32_t i = 0; i < cycle->count; ++i) {
+        uint32_t code = (cycle->codes[i] >> shift) & dac_mask;
+        if (code < minimum) minimum = code;
+        if (code > maximum) maximum = code;
+    }
+
+    uint32_t sampled_span = maximum - minimum;
+    if (sampled_span == 0U) return;
+
+    /* 周期回绕直接取下一周期的首点，按本周期真正采到的范围补齐端点。 */
+    uint32_t target_span = wave->high - wave->low;
+    for (uint32_t i = 0; i < cycle->count; ++i) {
+        uint32_t code = (cycle->codes[i] >> shift) & dac_mask;
+        uint32_t scaled = wave->low +
+            ((code - minimum) * target_span + sampled_span/2U) / sampled_span;
+        cycle->codes[i] = (cycle->codes[i] & ~(dac_mask << shift)) | (scaled << shift);
+    }
+}
+
+static bool BuildManualCycle(const WavePlan *plan, ManualCycle *cycle, uint32_t min_ticks)
 {
     const SignalTiming *t = &plan->timing;
-    ManualCycle *cycle = &plan->cycle;
     cycle->count = 0;
-    if (t->period > clock_info.timer_hz/CYCLE_TABLE_MIN_HZ) return true;
+    if (t->period > timer_hz/CYCLE_TABLE_MIN_HZ) return true;
+
+    if (min_ticks < SIGNAL_MIN_TICKS) min_ticks = SIGNAL_MIN_TICKS;
 
     /* 方波边沿作为段的起点。没有方波时，整个周期是一段。 */
     uint32_t segments = t->count ? t->count : 1U;
@@ -358,11 +403,9 @@ static bool BuildManualCycle(WavePlan *plan)
         uint32_t end = i+1U < segments ? t->edge[i+1U] :
                        t->period + (t->count ? t->edge[0] : 0U);
         uint32_t span = end-start;
-        uint32_t step = clock_info.sample_ticks;
-        uint32_t parts = plan->smooth ? (span+step-1U)/step : 1U;
-        uint32_t max_parts = span/SIGNAL_MIN_TICKS;
-        if (!max_parts) return false;
-        if (parts > max_parts) parts = max_parts;
+        if (span < SIGNAL_MIN_TICKS) return false;
+        /* 将每段能容纳的样点排满。扫频交接的短区段保留方波边沿。 */
+        uint32_t parts = plan->smooth && span >= min_ticks ? span/min_ticks : 1U;
         if (parts > CYCLE_TABLE_CAPACITY-cycle->count) return false;
         for (uint32_t k=0; k<parts; ++k) {
             /* 均分整数计数：相邻分点之差是保持时间，所有差值之和等于一周期。 */
@@ -375,18 +418,22 @@ static bool BuildManualCycle(WavePlan *plan)
             cycle->reloads[index] = (uint16_t)(right-left-1U);
         }
     }
+    for (unsigned ch = 0; ch < GENERATOR_CHANNELS; ++ch) {
+        if (plan->wave[ch].type == WAVE_SAWTOOTH) {
+            FitSawtoothRange(cycle, &plan->wave[ch], 16U*ch);
+        }
+    }
     return true;
 } /* BuildManualCycle：前台准备高频一周期，方波边沿按计划落点。 */
 
 __attribute__((optimize("O2")))
-static void CopyManualCycle(const WavePlan *plan, uint32_t *codes, uint16_t *reloads,
-                            uint32_t count)
+static void CopyManualCycle(const WavePlan *plan, const ManualCycle *cycle,
+                            uint32_t *codes, uint16_t *reloads, uint32_t count)
 {
-    const ManualCycle *cycle = &plan->cycle;
     uint32_t slot = 0, distance = plan->timing.period;
     for (uint32_t i=0; i<cycle->count; ++i) {
         uint32_t pos = cycle->positions[i];
-        uint32_t ticks = pos >= position ? pos-position : pos+plan->timing.period-position;
+        uint32_t ticks = pos >= cursor.position ? pos-cursor.position : pos+plan->timing.period-cursor.position;
         if (ticks < distance) {
             slot = i;
             distance = ticks;
@@ -397,7 +444,7 @@ static void CopyManualCycle(const WavePlan *plan, uint32_t *codes, uint16_t *rel
     uint32_t written = 0;
     if (distance >= SIGNAL_MIN_TICKS) {
         /* 改频或扫频退出后，先在原相位输出一项，再接入周期表。 */
-        codes[0] = ManualCode(plan, position);
+        codes[0] = ManualCode(plan, cursor.position);
         reloads[0] = (uint16_t)(distance-1U);
         written = 1;
     }
@@ -418,40 +465,45 @@ static void CopyManualCycle(const WavePlan *plan, uint32_t *codes, uint16_t *rel
                           codes+written, reloads+written, copy);
         filled += copy;
     }
-    position = cycle->positions[(slot+remaining)%cycle->count];
+    cursor.position = cycle->positions[(slot+remaining)%cycle->count];
 } /* CopyManualCycle：复制周期数据并保存下一项位置供跨半区续播。 */
 
 __attribute__((optimize("O2")))
-static void FillManual(uint32_t *codes, uint16_t *reloads, uint32_t count)
+static void FillManual(const WavePlan *plan, const ManualCycle *cycle,
+                       uint32_t *codes, uint16_t *reloads, uint32_t count)
 {
-    const WavePlan *plan=&plans[selected];
     const SignalTiming *t=&plan->timing;
-    if (current_period!=t->period) {
+    if (cursor.current_period!=t->period) {
         /* 改频保留周期位置比例，两路仍共享同一实际周期。 */
-        position=current_period ? (uint32_t)((uint64_t)position*t->period/current_period) : 0;
-        current_period=t->period;
+        cursor.position=cursor.current_period ? (uint32_t)((uint64_t)cursor.position*t->period/cursor.current_period) : 0;
+        cursor.current_period=t->period;
     }
-    if (plan->cycle.count) {
-        CopyManualCycle(plan, codes, reloads, count);
+    if (cycle->count) {
+        CopyManualCycle(plan, cycle, codes, reloads, count);
         return;
     }
-    bool smooth=plan->smooth || transition_index[0]<TRANSITION_POINTS || transition_index[1]<TRANSITION_POINTS;
-    uint32_t step=smooth ? clock_info.timer_hz/MANUAL_LOW_SAMPLE_HZ : clock_info.timer_hz/1000000U*MAX_HOLD_US;
-    uint32_t p=position, period=t->period, shift=t->shift;
-    uint64_t rate=t->phase_rate;
+    bool smooth=plan->smooth || cursor.transition_index[0]<TRANSITION_POINTS || cursor.transition_index[1]<TRANSITION_POINTS;
+    uint32_t step=smooth ? timer_hz/MANUAL_LOW_SAMPLE_HZ : timer_hz/1000000U*MAX_HOLD_US;
+    uint32_t p=cursor.position, period=t->period, shift=t->shift;
+    uint64_t phase_rate=t->phase_rate;
     /* CH2相位=P1-shift/N；共同基准只需一次64位乘法，逐点不做除法。 */
-    uint32_t phase_shift=(uint32_t)(((uint64_t)shift*rate)>>16);
+    uint32_t manual_shift=(uint32_t)(((uint64_t)shift*phase_rate)>>16);
     const WaveShape *w0=&plan->wave[0], *w1=&plan->wave[1];
     if (plan->paired) {
-        uint32_t phase=(uint32_t)(((uint64_t)p*rate)>>16);
-        uint32_t delta=(uint32_t)(((uint64_t)step*rate)>>16);
+        uint32_t phase=(uint32_t)(((uint64_t)p*phase_rate)>>16);
+        uint32_t delta=(uint32_t)(((uint64_t)step*phase_rate)>>16);
         for (uint32_t i=0;i<count;++i) {
             codes[i]=WaveShape_PairCode(plan->pair_table,phase);
-            reloads[i]=(uint16_t)(step-1U);
-            p+=step;phase+=delta;
-            if (p>=period) {
-                p-=period;
-                phase=(uint32_t)(((uint64_t)p*rate)>>16);
+            uint32_t left = period-p;
+            if (left <= step+SIGNAL_MIN_TICKS-1U) {
+                uint32_t ticks = left < SIGNAL_MIN_TICKS ? SIGNAL_MIN_TICKS : left;
+                reloads[i] = (uint16_t)(ticks-1U);
+                p = ticks-left;
+                phase = (uint32_t)(((uint64_t)p*phase_rate)>>16);
+            } else {
+                reloads[i] = (uint16_t)(step-1U);
+                p += step;
+                phase += delta;
             }
         }
     } else {
@@ -463,14 +515,17 @@ static void FillManual(uint32_t *codes, uint16_t *reloads, uint32_t count)
         }
         for (uint32_t i=0;i<count;++i) {
             uint32_t local=p>=shift ? p-shift : p+period-shift;
-            uint32_t phase=(uint32_t)(((uint64_t)p*rate)>>16);
+            uint32_t phase=(uint32_t)(((uint64_t)p*phase_rate)>>16);
             uint16_t v0=Sample(w0,phase,p,t->high[0]);
-            uint16_t v1=Sample(w1,phase-phase_shift,local,t->high[1]);
+            uint16_t v1=Sample(w1,phase-manual_shift,local,t->high[1]);
             uint32_t ticks=step;
             if (t->count) {
                 if (distance<SIGNAL_MIN_TICKS) ticks=SIGNAL_MIN_TICKS;
                 else if (distance<=step) ticks=distance;
                 else if (distance-step<SIGNAL_MIN_TICKS) ticks=smooth ? distance : distance-SIGNAL_MIN_TICKS;
+            } else if (period-p <= step+SIGNAL_MIN_TICKS-1U) {
+                uint32_t left = period-p;
+                ticks = left < SIGNAL_MIN_TICKS ? SIGNAL_MIN_TICKS : left;
             }
             codes[i]=(uint32_t)v0 | ((uint32_t)v1<<16);
             reloads[i]=(uint16_t)(ticks-1U); /* 同一下标：两路电压及随后保持时间。 */
@@ -485,72 +540,79 @@ static void FillManual(uint32_t *codes, uint16_t *reloads, uint32_t count)
             }
         }
     }
-    position=p;
+    cursor.position=p;
 } /* FillManual：沿共同整数周期生成固定频率数据。 */
 
 __attribute__((optimize("O2")))
 static void FillBuffer(uint32_t *codes, uint16_t *reloads, uint32_t count)
 {
     const WavePlan *plan = &plans[selected];
+    before_fill = cursor;
+    mode_before_fill = output_mode;
     staged_mark.id = 0;
     for (unsigned ch=0;ch<2;++ch)
-        if (current_type[ch]!=plan->params.channel[ch].type) {
-            current_type[ch]=plan->params.channel[ch].type;
-            transition_start[ch]=last_code[ch];transition_index[ch]=0;
+        if (cursor.current_type[ch]!=plan->params.channel[ch].type) {
+            cursor.current_type[ch]=plan->params.channel[ch].type;
+            cursor.transition_start[ch]=cursor.last_code[ch];cursor.transition_index[ch]=0;
         }
 
     OutputMode mode = output_mode;
     if (mode == OUTPUT_START_SWEEP) {
-        if (!sweep_rendered && current_period)
-            sweep_phase = ((uint64_t)position << 32)/current_period << 16;
-        generated_ticks = 0;
-        knot_end = 0;
-        stopped = false;
-        held_hz = sweep_plan.config.end_hz;
-        sweep_rate_scale = (float)SWEEP_PHASE_SCALE/clock_info.timer_hz;
-        sweep_rendered = true;
+        if (!cursor.sweep_rendered && cursor.current_period)
+            cursor.sweep_phase = ((uint64_t)cursor.position << 32)/cursor.current_period << 16;
+        cursor.generated_ticks = 0;
+        cursor.knot_end = 0;
+        cursor.stopped = false;
+        cursor.held_hz = sweep_plan.config.end_hz;
+        cursor.sweep_rendered = true;
         output_mode = OUTPUT_SWEEP;
     }
-    if (mode == OUTPUT_MANUAL) {
-        if (sweep_rendered) {
-            current_period = plan->timing.period;
-            position = (uint32_t)(((sweep_phase >> 16)*current_period) >> 32);
-            sweep_rendered = false;
+    if (mode == OUTPUT_MANUAL || mode == OUTPUT_PREPARE_SWEEP) {
+        if (cursor.sweep_rendered) {
+            cursor.current_period = plan->timing.period;
+            cursor.position = (uint32_t)(((cursor.sweep_phase >> 16)*cursor.current_period) >> 32);
+            cursor.sweep_rendered = false;
         }
-        FillManual(codes, reloads, count);
-    } else if (stop_requested && !stopped && generated_ticks < sweep_plan.duration_ticks) {
-        stopped = true;
-        stopped_at = generated_ticks;
-        held_hz = Sweep_Frequency(&sweep_plan, generated_ticks);
-        knot_end = generated_ticks;
+        const ManualCycle *cycle = mode == OUTPUT_PREPARE_SWEEP ? &sweep_entry_cycle : &plan->cycle;
+        FillManual(plan, cycle, codes, reloads, count);
+        if (mode == OUTPUT_PREPARE_SWEEP) output_mode = OUTPUT_START_SWEEP;
+    } else if (stop_requested && !cursor.stopped && cursor.generated_ticks < sweep_plan.duration_ticks) {
+        cursor.stopped = true;
+        cursor.stopped_at = cursor.generated_ticks;
+        cursor.held_hz = Sweep_Frequency(&sweep_plan, cursor.generated_ticks);
+        cursor.knot_end = cursor.generated_ticks;
     }
 
-    if (mode != OUTPUT_MANUAL) {
+    if (mode == OUTPUT_START_SWEEP || mode == OUTPUT_SWEEP) {
         staged_mark.id = sweep_id;
-        staged_mark.start = generated_ticks;
+        staged_mark.start = cursor.generated_ticks;
         FillSweep(plan, codes, reloads, count);
-        staged_mark.end = generated_ticks;
         staged_mark.tail_ticks[1] = reloads[count-1U]+1U;
         staged_mark.tail_ticks[0] = reloads[count-2U]+1U;
-        staged_mark.tail[1] = staged_mark.end-staged_mark.tail_ticks[1];
+        staged_mark.tail[1] = cursor.generated_ticks-staged_mark.tail_ticks[1];
         staged_mark.tail[0] = staged_mark.tail[1]-staged_mark.tail_ticks[0];
     }
     /* 切换类型才做32点过渡，稳态逐点路径不读写过渡状态。 */
     for (unsigned ch=0;ch<2;++ch) {
         uint32_t n=0, bit=ch*16U;
-        while (n<count && transition_index[ch]<TRANSITION_POINTS) {
-            int32_t a=transition_start[ch], b=(codes[n]>>bit)&0x0FFFU;
-            uint32_t v=(uint32_t)(a+(b-a)*(int32_t)transition_index[ch]/(int32_t)TRANSITION_POINTS);
+        while (n<count && cursor.transition_index[ch]<TRANSITION_POINTS) {
+            int32_t a=cursor.transition_start[ch], b=(codes[n]>>bit)&0x0FFFU;
+            uint32_t v=(uint32_t)(a+(b-a)*(int32_t)cursor.transition_index[ch]/(int32_t)TRANSITION_POINTS);
             codes[n]=(codes[n]&~(0x0FFFU<<bit)) | (v<<bit);
-            ++n;++transition_index[ch];
+            ++n;++cursor.transition_index[ch];
         }
-        last_code[ch]=(uint16_t)((codes[count-1U]>>bit)&0x0FFFU);
+        cursor.last_code[ch]=(uint16_t)((codes[count-1U]>>bit)&0x0FFFU);
     }
 } /* FillBuffer：生成下一半区和时间记录，等DMA驱动安全发布。 */
 
 __attribute__((optimize("O2")))
-static void PublishBuffer(uint32_t half)
+static void FinishBuffer(uint32_t half, bool published)
 {
+    if (!published) {
+        cursor = before_fill;
+        output_mode = mode_before_fill;
+        return;
+    }
     ++revision;
     __DMB();
     old_marks[half] = marks[half];
@@ -558,11 +620,11 @@ static void PublishBuffer(uint32_t half)
     marks[half].serial = revision;
     __DMB();
     ++revision;
-} /* PublishBuffer：发布已经写入DMA数组的播放时间，保留旧尾项。 */
+} /* 发布已提交半区的播放时间，或丢弃过期半区的生成进度。 */
 
 GeneratorResult Generator_Set(unsigned channel, GeneratorField field, float value)
 {
-    if (channel>=2 || !isfinite(value) || !clock_info.timer_hz) return GENERATOR_INVALID;
+    if (channel>=2 || !isfinite(value) || !timer_hz) return GENERATOR_INVALID;
     SweepStatus sweep;
     Generator_GetSweepStatus(&sweep);
     if (sweep.state == SWEEP_RUNNING || sweep.state == SWEEP_PENDING) return GENERATOR_SWEEP_BUSY;
@@ -583,17 +645,20 @@ GeneratorResult Generator_Set(unsigned channel, GeneratorField field, float valu
         next->params.phase_deg=value;break;
     case GENERATOR_VPP:
         if (value<GENERATOR_MIN_V || value>GENERATOR_MAX_V) return GENERATOR_INVALID;
-        p->vpp=value;
-        /* 保留新Vpp，将偏置夹到[L+Vpp/2,H-Vpp/2]。 */
-        p->offset=fminf(OUTPUT_MAX_V-value/2,fmaxf(OUTPUT_MIN_V+value/2,p->offset));
-        next->limited[channel]=fabsf(p->offset-plans[selected].params.channel[channel].offset)>0.000001f;
+        /* 先将 Vpp 限到可用摆幅，再按 Offset ± Vpp/2 调整偏置。 */
+        p->vpp=fminf(value, OUTPUT_MAX_V-OUTPUT_MIN_V);
+        p->offset=fminf(OUTPUT_MAX_V-p->vpp/2, fmaxf(OUTPUT_MIN_V+p->vpp/2,p->offset));
+        next->limited[channel]=value-p->vpp>0.000001f ||
+            fabsf(p->offset-plans[selected].params.channel[channel].offset)>0.000001f;
         break;
     case GENERATOR_OFFSET:
         if (value<GENERATOR_MIN_V || value>GENERATOR_MAX_V) return GENERATOR_INVALID;
-        p->offset=value;
-        /* Vpp最大值=2*min(Offset-L,H-Offset)，仅限幅当前通道。 */
-        p->vpp=fminf(p->vpp,2*fminf(value-OUTPUT_MIN_V,OUTPUT_MAX_V-value));
-        next->limited[channel]=fabsf(p->vpp-plans[selected].params.channel[channel].vpp)>0.000001f;
+        /* 先为最小 Vpp 留出半幅，再按偏置到两条边界的距离限幅。 */
+        p->offset=fminf(OUTPUT_MAX_V-GENERATOR_MIN_V/2,
+                        fmaxf(OUTPUT_MIN_V+GENERATOR_MIN_V/2,value));
+        p->vpp=fminf(p->vpp,2*fminf(p->offset-OUTPUT_MIN_V,OUTPUT_MAX_V-p->offset));
+        next->limited[channel]=fabsf(p->offset-value)>0.000001f ||
+            fabsf(p->vpp-plans[selected].params.channel[channel].vpp)>0.000001f;
         break;
     case GENERATOR_DUTY:
         if (p->type!=WAVE_SQUARE || value<GENERATOR_MIN_DUTY || value>GENERATOR_MAX_DUTY)
@@ -603,12 +668,12 @@ GeneratorResult Generator_Set(unsigned channel, GeneratorField field, float valu
     }
     WaveType types[2]={next->params.channel[0].type,next->params.channel[1].type};
     float duties[2]={next->params.channel[0].duty,next->params.channel[1].duty};
-    if (!SignalTiming_Build(&next->timing,clock_info.timer_hz,next->params.hz,
+    if (!SignalTiming_Build(&next->timing,timer_hz,next->params.hz,
                             next->params.phase_deg,types,duties)) return GENERATOR_TIMING_LIMIT;
     next->smooth=types[0]!=WAVE_SQUARE || types[1]!=WAVE_SQUARE;
     for (unsigned ch=0;ch<2;++ch) {
         const GeneratorChannel *c=&next->params.channel[ch];
-        if (!WaveShape_Build(&next->wave[ch],c->type,c->vpp,c->offset,c->duty,REFERENCE_VOLTAGE_V))
+        if (!WaveShape_Build(&next->wave[ch],c->type,c->vpp,c->offset,REFERENCE_VOLTAGE_V))
             return GENERATOR_INVALID;
     }
     next->paired=(types[0]==WAVE_SINE || types[0]==WAVE_TRIANGLE) &&
@@ -617,7 +682,7 @@ GeneratorResult Generator_Set(unsigned channel, GeneratorField field, float valu
         uint32_t shift=(uint32_t)(((uint64_t)next->timing.shift*next->timing.phase_rate)>>16);
         WaveShape_Pack(next->pair_table,next->wave,shift);
     }
-    if (!BuildManualCycle(next)) return GENERATOR_TIMING_LIMIT;
+    if (!BuildManualCycle(next, &next->cycle, SIGNAL_MIN_TICKS)) return GENERATOR_TIMING_LIMIT;
     uint32_t mask=__get_PRIMASK();
     __disable_irq();__DMB();selected^=1U;output_mode=OUTPUT_MANUAL;__set_PRIMASK(mask);
     return GENERATOR_OK;
@@ -625,7 +690,9 @@ GeneratorResult Generator_Set(unsigned channel, GeneratorField field, float valu
 
 bool Generator_Init(void)
 {
-    if (!WaveOut_Init(SAMPLE_RATE_HZ,&clock_info) || clock_info.sample_ticks<SIGNAL_MIN_TICKS) return false;
+    timer_hz = WaveOut_Init();
+    if (timer_hz < GENERATOR_MAX_HZ * SIGNAL_MIN_TICKS * 4U) return false;
+    sweep_rate_scale = (float)SWEEP_PHASE_SCALE/timer_hz;
     output_mode = OUTPUT_MANUAL;
     selected=0;
     plans[0].params.hz=DEFAULT_FREQUENCY_HZ;
@@ -635,13 +702,13 @@ bool Generator_Init(void)
         plans[0].limited[ch]=false;
     }
     if (Generator_Set(0,GENERATOR_WAVE,WAVE_SINE)!=GENERATOR_OK) return false;
-    position=0;current_period=plans[selected].timing.period;
+    cursor.position=0;cursor.current_period=plans[selected].timing.period;
     for (unsigned ch=0;ch<2;++ch) {
-        current_type[ch]=WAVE_SINE;transition_index[ch]=TRANSITION_POINTS;
-        last_code[ch]=WaveShape_Code(&plans[selected].wave[ch],0);
+        cursor.current_type[ch]=WAVE_SINE;cursor.transition_index[ch]=TRANSITION_POINTS;
+        cursor.last_code[ch]=WaveShape_Code(&plans[selected].wave[ch],0);
     }
     FillBuffer(dma_buffer,arr_buffer,2U*HALF_BUFFER_POINTS);
-    running=WaveOut_Start(dma_buffer,arr_buffer,2U*HALF_BUFFER_POINTS,FillBuffer,PublishBuffer);
+    running=WaveOut_Start(dma_buffer,arr_buffer,2U*HALF_BUFFER_POINTS,FillBuffer,FinishBuffer);
     return running;
 } /* Generator_Init：两个通道准备完成后一起启动，初始化阶段不产生相位差。 */
 
@@ -649,7 +716,7 @@ void Generator_GetStatus(GeneratorStatus *out)
 {
     const WavePlan *p=&plans[selected];
     out->params=p->params;out->running=running;
-    out->digital_hz=p->timing.period ? clock_info.timer_hz/(float)p->timing.period : 0;
+    out->digital_hz=p->timing.period ? timer_hz/(float)p->timing.period : 0;
     out->digital_phase=p->timing.period ? 360.0f*p->timing.shift/p->timing.period : 0;
     for (unsigned ch=0;ch<2;++ch) {
         out->limited[ch]=p->limited[ch];
@@ -663,5 +730,6 @@ void Generator_GetStatus(GeneratorStatus *out)
         for (unsigned ch = 0; ch < 2; ++ch)
             out->digital_duty[ch] = duty_phase[ch]*(100.0f/4294967296.0f);
     }
-    WaveOut_GetStats(&out->stats);
+    if (out->digital_phase == 0.0f && p->params.phase_deg == 360.0f)
+        out->digital_phase = 360.0f;
 } /* Generator_GetStatus：返回两路生效配置及数字推算值，不冒充模拟测量。 */

@@ -7,7 +7,7 @@
 
 #define ADC_REFERENCE_V 3.3f
 #define TARGET_POINTS_PER_PERIOD 128U
-#define MAX_SAMPLE_HZ 250000U /* 21 MHz / (56+12) 约309 kS/s，保留触发余量。 */
+#define MAX_SAMPLE_HZ 700000U /* 21 MHz / (15+12) 约778 kS/s。 */
 #define MIN_SMOOTH_POINTS 32.0f
 #define MIN_PULSE_POINTS 3.0f
 #define CAPTURE_POINTS 2048U
@@ -58,11 +58,11 @@ static void Analyze(void)
     float duty = snapshot.digital_duty[0] / 100.0f;
     bool enough = square ? points*fminf(duty,1.0f-duty) >= MIN_PULSE_POINTS :
                            points >= MIN_SMOOTH_POINTS;
-    SignalMeasurement m = SignalMeasure(samples, count, sample_hz, ADC_REFERENCE_V, square);
     if (!enough) {
         result.state = TEST_UNRESOLVED;
         return;
     }
+    SignalMeasurement m = SignalMeasure(samples, count, sample_hz, ADC_REFERENCE_V, square);
     if (!m.periodic) {
         result.state = TEST_NO_SIGNAL;
         return;

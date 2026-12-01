@@ -8,40 +8,30 @@
 static uint32_t *output_codes;
 static uint16_t *output_reloads;
 static uint32_t half_size, buffer_size, timer_hz;
-#define PUBLISH_RESERVE_CYCLES 4096U /* 复制一对半区、发布索引和中断退出的余量。 */
+#define PUBLISH_RESERVE_CYCLES (16U * WAVE_OUT_HALF_POINTS) /* 复制一对半区、发布索引和中断退出的余量。 */
 static WaveOutRefill fill_callback;
-static WaveOutPublished publish_callback;
+static WaveOutRefillResult finish_callback;
 static uint32_t candidate_codes[WAVE_OUT_HALF_POINTS];
 static uint16_t candidate_reloads[WAVE_OUT_HALF_POINTS];
-static uint32_t half_ticks[2], candidate_ticks;
-static bool candidate_ready;
+static uint32_t half_ticks[2];
 static volatile WaveOutStats stats;
 static void CodeHalf(DMA_HandleTypeDef *handle);
 static void CodeFull(DMA_HandleTypeDef *handle);
 static void CodeError(DMA_HandleTypeDef *handle);
 
-bool WaveOut_Init(uint32_t sample_hz, WaveOutClock *clock)
+uint32_t WaveOut_Init(void)
 {
-    if (clock == NULL || sample_hz == 0U) return false;
     RCC_ClkInitTypeDef clocks;
     uint32_t latency;
     HAL_RCC_GetClockConfig(&clocks, &latency);
     timer_hz = HAL_RCC_GetPCLK1Freq();
     if (clocks.APB1CLKDivider != RCC_HCLK_DIV1) timer_hz *= 2U;
-    uint32_t ticks = (timer_hz + sample_hz/2U)/sample_hz;
-    if (ticks == 0U || ticks > 65536U) return false;
     __HAL_TIM_DISABLE(&htim6);
     __HAL_TIM_DISABLE_DMA(&htim6, TIM_DMA_UPDATE);
     __HAL_TIM_SET_PRESCALER(&htim6, 0);
-    __HAL_TIM_SET_AUTORELOAD(&htim6, ticks-1U);
-    __HAL_TIM_SET_COUNTER(&htim6, 0);
-    htim6.Instance->EGR = TIM_EGR_UG;
-    __HAL_TIM_CLEAR_FLAG(&htim6, TIM_FLAG_UPDATE);
-    clock->timer_hz = timer_hz;
-    clock->sample_ticks = ticks;
     stats = (WaveOutStats){0};
-    return true;
-} /* WaveOut_Init：仅启动前设置PSC=0，运行中由DMA更新ARR预装载值。 */
+    return timer_hz;
+}
 
 static void ArrError(DMA_HandleTypeDef *handle)
 {
@@ -53,23 +43,27 @@ __attribute__((optimize("O2")))
 static uint32_t SumTicks(const uint16_t *values, uint32_t count)
 {
     uint32_t sum = count;
+    while (count >= 4U) {
+        sum += (uint32_t)values[0] + values[1] + values[2] + values[3];
+        values += 4U;
+        count -= 4U;
+    }
     for (uint32_t i = 0; i < count; ++i) sum += values[i];
     return sum;
 } /* SumTicks：以Σ(ARR+1)计算这一段的播放时间。 */
 
 bool WaveOut_Start(uint32_t *codes, uint16_t *reloads, uint32_t count,
-                   WaveOutRefill refill, WaveOutPublished published)
+                   WaveOutRefill refill, WaveOutRefillResult finish)
 {
     DMA_HandleTypeDef *arr_dma = htim6.hdma[TIM_DMA_ID_UPDATE];
     if (codes == NULL || reloads == NULL || refill == NULL || arr_dma == NULL ||
-        timer_hz == 0U || count != 2U*WAVE_OUT_HALF_POINTS || published == NULL) return false;
+        timer_hz == 0U || count != 2U*WAVE_OUT_HALF_POINTS || finish == NULL) return false;
     output_codes = codes;
     output_reloads = reloads;
     buffer_size = count;
     half_size = count/2U;
     fill_callback = refill;
-    publish_callback = published;
-    candidate_ready = false;
+    finish_callback = finish;
     half_ticks[0] = SumTicks(reloads, half_size);
     half_ticks[1] = SumTicks(reloads+half_size, half_size);
     /* ARR预装载和DAC的DHR都提前一项生效：同一个DMA下标存下一对数据。
@@ -121,22 +115,42 @@ bool WaveOut_Start(uint32_t *codes, uint16_t *reloads, uint32_t count,
 __attribute__((optimize("O2")))
 static bool GetWindow(uint32_t half, uint32_t *ticks)
 {
-    uint32_t codes_left = __HAL_DMA_GET_COUNTER(hdac.DMA_Handle1);
-    uint32_t arr_left = __HAL_DMA_GET_COUNTER(htim6.hdma[TIM_DMA_ID_UPDATE]);
-    uint32_t gap = codes_left > arr_left ? codes_left-arr_left : arr_left-codes_left;
-    if (gap > 1U && gap < buffer_size-1U) {
-        ++stats.sync_errors;
-        return false;
-    }
+    DMA_HandleTypeDef *codes_dma = hdac.DMA_Handle1;
+    DMA_HandleTypeDef *arr_dma = htim6.hdma[TIM_DMA_ID_UPDATE];
     uint32_t minimum = half == 0U ? 1U : half_size+1U;
     uint32_t maximum = half == 0U ? half_size : buffer_size;
-    if (codes_left < minimum || codes_left > maximum ||
-        arr_left < minimum || arr_left > maximum) return false;
+    uint32_t codes_left = 0, arr_left = 0;
+    unsigned mismatches = 0;
+    bool ready = false;
+
+    /* 每次读取用 DAC 流夹住 ARR 流，跳过跨触发或跨循环装载的快照。
+     * DAC 中断可能先于 ARR 流越过半区边界，有界重读后再判断。 */
+    for (unsigned attempt = 0; attempt < 4U; ++attempt) {
+        codes_left = __HAL_DMA_GET_COUNTER(codes_dma);
+        arr_left = __HAL_DMA_GET_COUNTER(arr_dma);
+        if (!codes_left || !arr_left || codes_left != __HAL_DMA_GET_COUNTER(codes_dma)) continue;
+        uint32_t gap = codes_left > arr_left ? codes_left-arr_left : arr_left-codes_left;
+        if (gap > 1U && gap < buffer_size-1U) {
+            ++mismatches;
+            continue;
+        }
+        if (codes_left >= minimum && codes_left <= maximum &&
+            arr_left >= minimum && arr_left <= maximum) {
+            ready = true;
+            break;
+        }
+    }
+    if (!ready) {
+        if (mismatches >= 2U) ++stats.sync_errors;
+        return false;
+    }
     uint32_t left = codes_left < arr_left ? codes_left : arr_left;
     uint32_t active = half^1U;
     uint32_t offset = active*half_size;
     uint32_t consumed = maximum-left+1U;
     if (consumed >= half_size-1U) return false;
+
+    if (!ticks) return true;
 
     /* 活动半区总时长减掉已读和可能在途的部分，保守估计剩余时间。 */
     uint32_t used = SumTicks(output_reloads+offset, consumed);
@@ -153,20 +167,17 @@ static void RefillHalf(uint32_t half)
         ++stats.late_count;
         return;
     }
-    if (!candidate_ready) {
-        fill_callback(candidate_codes, candidate_reloads, half_size);
-        candidate_ticks = SumTicks(candidate_reloads, half_size);
-        candidate_ready = true;
-    }
+    fill_callback(candidate_codes, candidate_reloads, half_size);
+    uint32_t candidate_ticks = SumTicks(candidate_reloads, half_size);
 
-    /* 生成在临时数组中进行。若错过截止时间，保留结果供下次安全发布。 */
-    uint32_t remaining;
-    bool safe = GetWindow(half, &remaining);
+    /* 截止时间来自重填开始时的播放位置，禁止将过期结果转交给另一半区。 */
+    bool safe = GetWindow(half, NULL);
     uint32_t elapsed = DWT->CYCCNT-start;
     if (!safe || (uint64_t)(elapsed+PUBLISH_RESERVE_CYCLES)*timer_hz >=
-                 (uint64_t)ticks*SystemCoreClock ||
-                 (uint64_t)PUBLISH_RESERVE_CYCLES*timer_hz >= (uint64_t)remaining*SystemCoreClock) {
-        if (elapsed > stats.max_fill_cycles) stats.max_fill_cycles = elapsed;
+                 (uint64_t)ticks*SystemCoreClock) {
+        finish_callback(half, false);
+        uint32_t cycles = DWT->CYCCNT-start;
+        if (cycles > stats.max_fill_cycles) stats.max_fill_cycles = cycles;
         ++stats.late_count;
         return;
     }
@@ -175,8 +186,7 @@ static void RefillHalf(uint32_t half)
                       candidate_codes, candidate_reloads, half_size);
     __DMB();
     half_ticks[half] = candidate_ticks;
-    publish_callback(half);
-    candidate_ready = false;
+    finish_callback(half, true);
     uint32_t cycles = DWT->CYCCNT-start;
     if (cycles > stats.max_fill_cycles) stats.max_fill_cycles = cycles;
 } /* RefillHalf：当前窗口足够才发布，历史最大耗时只用于诊断。 */
