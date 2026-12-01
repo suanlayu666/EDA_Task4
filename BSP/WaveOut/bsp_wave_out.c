@@ -4,7 +4,6 @@
 #include "tim.h"
 #include "screen_delay.h"
 #include <stddef.h>
-#include <string.h>
 
 static uint32_t *output_codes;
 static uint16_t *output_reloads;
@@ -172,8 +171,8 @@ static void RefillHalf(uint32_t half)
         return;
     }
     uint32_t offset = half*half_size;
-    memcpy(output_codes+offset, candidate_codes, sizeof candidate_codes);
-    memcpy(output_reloads+offset, candidate_reloads, sizeof candidate_reloads);
+    WaveOut_CopyPairs(output_codes+offset, output_reloads+offset,
+                      candidate_codes, candidate_reloads, half_size);
     __DMB();
     half_ticks[half] = candidate_ticks;
     publish_callback(half);

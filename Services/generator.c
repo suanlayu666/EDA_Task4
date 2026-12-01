@@ -11,6 +11,9 @@
 #define OUTPUT_MIN_V 0.1f
 #define OUTPUT_MAX_V 3.2f
 #define SAMPLE_RATE_HZ 2000000U
+#define CYCLE_TABLE_MIN_HZ 50000U
+#define CYCLE_TABLE_CAPACITY 48U
+#define MANUAL_LOW_SAMPLE_HZ 500000U
 #define HALF_BUFFER_POINTS WAVE_OUT_HALF_POINTS
 #define SWEEP_MIN_SAMPLE_HZ 500000U
 #define SWEEP_POINTS_PER_CYCLE 10U
@@ -18,9 +21,17 @@
 #define TRANSITION_POINTS 32U
 
 typedef struct {
+    uint32_t codes[CYCLE_TABLE_CAPACITY];
+    uint16_t reloads[CYCLE_TABLE_CAPACITY];
+    uint16_t positions[CYCLE_TABLE_CAPACITY];
+    uint32_t count;
+} ManualCycle;
+
+typedef struct {
     GeneratorParams params;
     bool limited[2], smooth, paired;
     SignalTiming timing;
+    ManualCycle cycle;
     WaveShape wave[2];
     uint32_t pair_table[WAVE_TABLE_SIZE+1U];
 } WavePlan;
@@ -320,6 +331,96 @@ uint16_t Sample(const WaveShape *wave, uint32_t phase, uint32_t local, uint32_t 
     return wave->type==WAVE_SQUARE ? (local<high ? wave->high : wave->low) : WaveShape_Code(wave,phase);
 } /* Sample：方波按整数边沿取值，其他波形按归一化相位取样。 */
 
+static inline __attribute__((always_inline))
+uint32_t ManualCode(const WavePlan *plan, uint32_t p)
+{
+    const SignalTiming *t = &plan->timing;
+    uint32_t p2 = p >= t->shift ? p-t->shift : p+t->period-t->shift;
+    /* P = floor(位置 × 2^32 / N)，用同一份预计算倒数。 */
+    uint32_t phase1 = (uint32_t)(((uint64_t)p*t->phase_rate)>>16);
+    uint32_t phase2 = (uint32_t)(((uint64_t)p2*t->phase_rate)>>16);
+    uint32_t ch1 = Sample(&plan->wave[0], phase1, p, t->high[0]);
+    uint32_t ch2 = Sample(&plan->wave[1], phase2, p2, t->high[1]);
+    return ch1 | (ch2<<16);
+} /* ManualCode：按共同周期位置生成双路打包码。 */
+
+static bool BuildManualCycle(WavePlan *plan)
+{
+    const SignalTiming *t = &plan->timing;
+    ManualCycle *cycle = &plan->cycle;
+    cycle->count = 0;
+    if (t->period > clock_info.timer_hz/CYCLE_TABLE_MIN_HZ) return true;
+
+    /* 方波边沿作为段的起点。没有方波时，整个周期是一段。 */
+    uint32_t segments = t->count ? t->count : 1U;
+    for (uint32_t i=0; i<segments; ++i) {
+        uint32_t start = t->count ? t->edge[i] : 0U;
+        uint32_t end = i+1U < segments ? t->edge[i+1U] :
+                       t->period + (t->count ? t->edge[0] : 0U);
+        uint32_t span = end-start;
+        uint32_t step = clock_info.sample_ticks;
+        uint32_t parts = plan->smooth ? (span+step-1U)/step : 1U;
+        uint32_t max_parts = span/SIGNAL_MIN_TICKS;
+        if (!max_parts) return false;
+        if (parts > max_parts) parts = max_parts;
+        if (parts > CYCLE_TABLE_CAPACITY-cycle->count) return false;
+        for (uint32_t k=0; k<parts; ++k) {
+            /* 均分整数计数：相邻分点之差是保持时间，所有差值之和等于一周期。 */
+            uint32_t left = start + span*k/parts;
+            uint32_t right = start + span*(k+1U)/parts;
+            uint32_t pos = left % t->period;
+            uint32_t index = cycle->count++;
+            cycle->positions[index] = (uint16_t)pos;
+            cycle->codes[index] = ManualCode(plan, pos);
+            cycle->reloads[index] = (uint16_t)(right-left-1U);
+        }
+    }
+    return true;
+} /* BuildManualCycle：前台准备高频一周期，方波边沿按计划落点。 */
+
+__attribute__((optimize("O2")))
+static void CopyManualCycle(const WavePlan *plan, uint32_t *codes, uint16_t *reloads,
+                            uint32_t count)
+{
+    const ManualCycle *cycle = &plan->cycle;
+    uint32_t slot = 0, distance = plan->timing.period;
+    for (uint32_t i=0; i<cycle->count; ++i) {
+        uint32_t pos = cycle->positions[i];
+        uint32_t ticks = pos >= position ? pos-position : pos+plan->timing.period-position;
+        if (ticks < distance) {
+            slot = i;
+            distance = ticks;
+        }
+        if (!distance) break;
+    }
+
+    uint32_t written = 0;
+    if (distance >= SIGNAL_MIN_TICKS) {
+        /* 改频或扫频退出后，先在原相位输出一项，再接入周期表。 */
+        codes[0] = ManualCode(plan, position);
+        reloads[0] = (uint16_t)(distance-1U);
+        written = 1;
+    }
+    /* 小于最短硬件间隔时直接接入下一个表点，提前量不足16计数。 */
+    uint32_t remaining = count-written;
+    uint32_t seed = remaining < cycle->count ? remaining : cycle->count;
+    uint32_t first = cycle->count-slot;
+    if (first > seed) first = seed;
+    WaveOut_CopyPairs(codes+written, reloads+written, cycle->codes+slot, cycle->reloads+slot, first);
+    if (first < seed) {
+        WaveOut_CopyPairs(codes+written+first, reloads+written+first,
+                          cycle->codes, cycle->reloads, seed-first);
+    }
+    for (uint32_t filled=seed; filled<remaining;) {
+        uint32_t copy = remaining-filled;
+        if (copy > filled) copy = filled;
+        WaveOut_CopyPairs(codes+written+filled, reloads+written+filled,
+                          codes+written, reloads+written, copy);
+        filled += copy;
+    }
+    position = cycle->positions[(slot+remaining)%cycle->count];
+} /* CopyManualCycle：复制周期数据并保存下一项位置供跨半区续播。 */
+
 __attribute__((optimize("O2")))
 static void FillManual(uint32_t *codes, uint16_t *reloads, uint32_t count)
 {
@@ -330,8 +431,12 @@ static void FillManual(uint32_t *codes, uint16_t *reloads, uint32_t count)
         position=current_period ? (uint32_t)((uint64_t)position*t->period/current_period) : 0;
         current_period=t->period;
     }
+    if (plan->cycle.count) {
+        CopyManualCycle(plan, codes, reloads, count);
+        return;
+    }
     bool smooth=plan->smooth || transition_index[0]<TRANSITION_POINTS || transition_index[1]<TRANSITION_POINTS;
-    uint32_t step=smooth ? clock_info.sample_ticks : clock_info.timer_hz/1000000U*MAX_HOLD_US;
+    uint32_t step=smooth ? clock_info.timer_hz/MANUAL_LOW_SAMPLE_HZ : clock_info.timer_hz/1000000U*MAX_HOLD_US;
     uint32_t p=position, period=t->period, shift=t->shift;
     uint64_t rate=t->phase_rate;
     /* CH2相位=P1-shift/N；共同基准只需一次64位乘法，逐点不做除法。 */
@@ -512,6 +617,7 @@ GeneratorResult Generator_Set(unsigned channel, GeneratorField field, float valu
         uint32_t shift=(uint32_t)(((uint64_t)next->timing.shift*next->timing.phase_rate)>>16);
         WaveShape_Pack(next->pair_table,next->wave,shift);
     }
+    if (!BuildManualCycle(next)) return GENERATOR_TIMING_LIMIT;
     uint32_t mask=__get_PRIMASK();
     __disable_irq();__DMB();selected^=1U;output_mode=OUTPUT_MANUAL;__set_PRIMASK(mask);
     return GENERATOR_OK;

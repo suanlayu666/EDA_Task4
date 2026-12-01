@@ -23,6 +23,17 @@ typedef struct {
     uint32_t sync_errors;
 } WaveOutStats;
 
+static inline __attribute__((always_inline))
+void WaveOut_CopyPairs(uint32_t *codes, uint16_t *reloads,
+                       const uint32_t *source_codes, const uint16_t *source_reloads,
+                       uint32_t count)
+{
+    for (uint32_t i=0; i<count; ++i) {
+        codes[i] = source_codes[i];
+        reloads[i] = source_reloads[i];
+    }
+} /* WaveOut_CopyPairs：用字和半字成对复制，源和目标区间不重叠。 */
+
 bool WaveOut_Init(uint32_t sample_hz, WaveOutClock *clock); /* 读取时钟并设置启动间隔。 */
 bool WaveOut_Start(uint32_t *codes, uint16_t *reloads, uint32_t count,
                    WaveOutRefill refill, WaveOutPublished published); /* 初始化成对输出与发布回调。 */
