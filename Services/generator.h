@@ -14,7 +14,7 @@ typedef enum {
     GENERATOR_WAVE, GENERATOR_FREQUENCY, GENERATOR_VPP,
     GENERATOR_OFFSET, GENERATOR_DUTY, GENERATOR_PHASE
 } GeneratorField;
-typedef enum { GENERATOR_OK, GENERATOR_INVALID, GENERATOR_TIMING_LIMIT, GENERATOR_SWEEP_BUSY } GeneratorResult;
+typedef enum { GENERATOR_OK, GENERATOR_INVALID, GENERATOR_TIMING_LIMIT, GENERATOR_SWEEP_BUSY, GENERATOR_OUTPUT_BUSY } GeneratorResult;
 typedef struct { WaveType type; float vpp, offset, duty; } GeneratorChannel;
 typedef struct {
     float hz, phase_deg;

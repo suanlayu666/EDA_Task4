@@ -9,4 +9,6 @@ typedef struct {
 } SignalMeasurement;
 SignalMeasurement SignalMeasure(const uint16_t *samples, uint32_t count,
                                 float sample_hz, float reference, bool square);
+void SignalMeasure_Voltage(const uint16_t *samples, uint32_t count, float sample_hz,
+                           float hz, float reference, bool linear, float *vpp, float *offset);
 #endif

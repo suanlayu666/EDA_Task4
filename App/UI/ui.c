@@ -271,7 +271,8 @@ static void ShowError(GeneratorResult result, uint16_t y)
     if (editing == GENERATOR_WAVE) home_error = true;
     LCD_Fill(8, y, lcddev.width-9U, y+18U, WHITE);
     Label(8, y, result==GENERATOR_TIMING_LIMIT ? "Timing limit" :
-          result==GENERATOR_SWEEP_BUSY ? "Sweep running" : "Invalid value", RED);
+          result==GENERATOR_SWEEP_BUSY ? "Sweep running" :
+          result==GENERATOR_OUTPUT_BUSY ? "Try again" : "Invalid value", RED);
 } /* ShowError：参数超出范围时提示错误并保持原输出。 */
 
 static void HandleKey(unsigned key)
@@ -351,7 +352,10 @@ static void DrawTest(bool full)
     static const char *states[] = {
         "", "Sampling...", "PASS", "FAIL: out of tolerance",
         "FAIL: clipping detected", "FAIL: no periodic signal",
-        "N/A: sample density too low", "FAIL: ADC/DMA capture error"
+        "FAIL: unstable signal", "FAIL: output not started",
+        "FAIL: ADC overrun", "FAIL: DMA transfer",
+        "FAIL: capture timeout", "FAIL: capture IRQ late", "FAIL: capture start",
+        "FAIL: output changed", "FAIL: output unstable", "FAIL: sweep is active"
     };
     LCD_Fill(8, 75, lcddev.width-9U, 213, WHITE);
     for (unsigned i = 0; i < 3; ++i) {

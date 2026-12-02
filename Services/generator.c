@@ -46,7 +46,7 @@ static uint32_t timer_hz;
 static bool running;
 
 typedef enum {
-    OUTPUT_MANUAL, OUTPUT_PREPARE_SWEEP, OUTPUT_START_SWEEP, OUTPUT_SWEEP
+    OUTPUT_MANUAL, OUTPUT_PREPARE_MANUAL, OUTPUT_PREPARE_SWEEP, OUTPUT_START_SWEEP, OUTPUT_SWEEP
 } OutputMode;
 typedef struct {
     uint32_t id, serial;
@@ -56,6 +56,8 @@ typedef struct {
 } SweepMark;
 
 static volatile OutputMode output_mode;
+static WavePlan manual_entry_plan;
+static unsigned pending_selected, manual_entry_halves;
 static volatile bool stop_requested;
 static SweepPlan sweep_plan;
 static uint32_t sweep_id, phase_shift, duty_phase[2], phase_edges[4], edge_count;
@@ -256,7 +258,7 @@ static bool ReadPlayback(uint64_t *elapsed)
 void Generator_GetSweepStatus(SweepStatus *out)
 {
     *out = (SweepStatus){0};
-    if (output_mode == OUTPUT_MANUAL) return;
+    if (output_mode == OUTPUT_MANUAL || output_mode == OUTPUT_PREPARE_MANUAL) return;
     out->state = SWEEP_PENDING;
     out->hz = sweep_plan.config.start_hz;
     uint64_t elapsed;
@@ -286,6 +288,7 @@ static bool BuildManualCycle(const WavePlan *plan, ManualCycle *cycle, uint32_t 
 
 GeneratorResult Generator_SweepStart(const SweepConfig *config)
 {
+    if (output_mode == OUTPUT_PREPARE_MANUAL) return GENERATOR_OUTPUT_BUSY;
     SweepStatus status;
     Generator_GetSweepStatus(&status);
     if (status.state == SWEEP_PENDING || status.state == SWEEP_RUNNING) return GENERATOR_SWEEP_BUSY;
@@ -430,16 +433,19 @@ __attribute__((optimize("O2")))
 static void CopyManualCycle(const WavePlan *plan, const ManualCycle *cycle,
                             uint32_t *codes, uint16_t *reloads, uint32_t count)
 {
-    uint32_t slot = 0, distance = plan->timing.period;
-    for (uint32_t i=0; i<cycle->count; ++i) {
-        uint32_t pos = cycle->positions[i];
-        uint32_t ticks = pos >= cursor.position ? pos-cursor.position : pos+plan->timing.period-cursor.position;
-        if (ticks < distance) {
-            slot = i;
-            distance = ticks;
-        }
-        if (!distance) break;
+    /* 周期表按相对首点的相位递增；二分定位，避免10kHz的525点线性扫描。
+     * 方波首边沿可能非零，先转到以首点为零的循环坐标。 */
+    uint32_t period=plan->timing.period, origin=cycle->positions[0];
+    uint32_t target=(cursor.position+period-origin)%period;
+    uint32_t low=0,high=cycle->count;
+    while (low<high) {
+        uint32_t middle=low+(high-low)/2U;
+        uint32_t position=(cycle->positions[middle]+period-origin)%period;
+        if (position<target) low=middle+1U;
+        else high=middle;
     }
+    uint32_t slot=low==cycle->count ? 0U : low;
+    uint32_t distance=(cycle->positions[slot]+period-cursor.position)%period;
 
     uint32_t written = 0;
     if (distance >= SIGNAL_MIN_TICKS) {
@@ -546,7 +552,7 @@ static void FillManual(const WavePlan *plan, const ManualCycle *cycle,
 __attribute__((optimize("O2")))
 static void FillBuffer(uint32_t *codes, uint16_t *reloads, uint32_t count)
 {
-    const WavePlan *plan = &plans[selected];
+    const WavePlan *plan = output_mode==OUTPUT_PREPARE_MANUAL ? &manual_entry_plan : &plans[selected];
     before_fill = cursor;
     mode_before_fill = output_mode;
     staged_mark.id = 0;
@@ -567,7 +573,7 @@ static void FillBuffer(uint32_t *codes, uint16_t *reloads, uint32_t count)
         cursor.sweep_rendered = true;
         output_mode = OUTPUT_SWEEP;
     }
-    if (mode == OUTPUT_MANUAL || mode == OUTPUT_PREPARE_SWEEP) {
+    if (mode == OUTPUT_MANUAL || mode == OUTPUT_PREPARE_MANUAL || mode == OUTPUT_PREPARE_SWEEP) {
         if (cursor.sweep_rendered) {
             cursor.current_period = plan->timing.period;
             cursor.position = (uint32_t)(((cursor.sweep_phase >> 16)*cursor.current_period) >> 32);
@@ -620,11 +626,19 @@ static void FinishBuffer(uint32_t half, bool published)
     marks[half].serial = revision;
     __DMB();
     ++revision;
+    if (output_mode==OUTPUT_PREPARE_MANUAL) {
+        manual_entry_halves|=1U<<half;
+        if (manual_entry_halves==3U) {
+            selected=pending_selected;
+            output_mode=OUTPUT_MANUAL;
+        }
+    }
 } /* 发布已提交半区的播放时间，或丢弃过期半区的生成进度。 */
 
 GeneratorResult Generator_Set(unsigned channel, GeneratorField field, float value)
 {
     if (channel>=2 || !isfinite(value) || !timer_hz) return GENERATOR_INVALID;
+    if (output_mode==OUTPUT_PREPARE_MANUAL) return GENERATOR_OUTPUT_BUSY;
     SweepStatus sweep;
     Generator_GetSweepStatus(&sweep);
     if (sweep.state == SWEEP_RUNNING || sweep.state == SWEEP_PENDING) return GENERATOR_SWEEP_BUSY;
@@ -683,8 +697,28 @@ GeneratorResult Generator_Set(unsigned channel, GeneratorField field, float valu
         WaveShape_Pack(next->pair_table,next->wave,shift);
     }
     if (!BuildManualCycle(next, &next->cycle, SIGNAL_MIN_TICKS)) return GENERATOR_TIMING_LIMIT;
+    float old_hz=sweep.state==SWEEP_IDLE ? plans[selected].params.hz : sweep.hz;
+    bool bridge=running && next->cycle.count==0 && old_hz>=CYCLE_TABLE_MIN_HZ;
+    if (bridge) {
+        /* 从高采样率切到低频计算路径，先把两个DMA半区换成低采样率的旧波形。
+         * 旧频率/相位继续推进，随后才用较长窗口生成新参数，避免永久超时。 */
+        manual_entry_plan=plans[selected];
+        manual_entry_plan.params.hz=old_hz;
+        WaveType old_types[2]={manual_entry_plan.params.channel[0].type,manual_entry_plan.params.channel[1].type};
+        float old_duties[2]={manual_entry_plan.params.channel[0].duty,manual_entry_plan.params.channel[1].duty};
+        if (!SignalTiming_Build(&manual_entry_plan.timing,timer_hz,old_hz,
+                                manual_entry_plan.params.phase_deg,old_types,old_duties) ||
+            !BuildManualCycle(&manual_entry_plan,&manual_entry_plan.cycle,timer_hz/MANUAL_LOW_SAMPLE_HZ))
+            return GENERATOR_TIMING_LIMIT;
+    }
     uint32_t mask=__get_PRIMASK();
-    __disable_irq();__DMB();selected^=1U;output_mode=OUTPUT_MANUAL;__set_PRIMASK(mask);
+    __disable_irq();
+    pending_selected=selected^1U;
+    manual_entry_halves=0;
+    __DMB();
+    if (bridge) output_mode=OUTPUT_PREPARE_MANUAL;
+    else { selected=pending_selected;output_mode=OUTPUT_MANUAL; }
+    __set_PRIMASK(mask);
     return GENERATOR_OK;
 } /* Generator_Set：计算备用双路计划，成功后一次提交；失败保留原输出。 */
 
@@ -714,7 +748,7 @@ bool Generator_Init(void)
 
 void Generator_GetStatus(GeneratorStatus *out)
 {
-    const WavePlan *p=&plans[selected];
+    const WavePlan *p=&plans[output_mode==OUTPUT_PREPARE_MANUAL ? pending_selected : selected];
     out->params=p->params;out->running=running;
     out->digital_hz=p->timing.period ? timer_hz/(float)p->timing.period : 0;
     out->digital_phase=p->timing.period ? 360.0f*p->timing.shift/p->timing.period : 0;

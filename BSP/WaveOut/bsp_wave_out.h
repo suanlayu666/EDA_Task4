@@ -17,28 +17,13 @@ typedef struct {
     uint32_t dac_underrun;
     uint32_t arr_errors;
     uint32_t sync_errors;
+    uint32_t window_misses, deadline_misses, copy_overruns;
+    uint32_t max_render_cycles, max_copy_cycles, last_window_cycles;
 } WaveOutStats;
 
-static inline __attribute__((always_inline))
 void WaveOut_CopyPairs(uint32_t *codes, uint16_t *reloads,
                        const uint32_t *source_codes, const uint16_t *source_reloads,
-                       uint32_t count)
-{
-    /* SRAM 数组按组复制，减少每项的循环开销。源与目标区间不重叠。 */
-    while (count >= 4U) {
-        __builtin_memcpy(codes, source_codes, 4U*sizeof(*codes));
-        __builtin_memcpy(reloads, source_reloads, 4U*sizeof(*reloads));
-        codes += 4U;
-        reloads += 4U;
-        source_codes += 4U;
-        source_reloads += 4U;
-        count -= 4U;
-    }
-    for (uint32_t i = 0; i < count; ++i) {
-        codes[i] = source_codes[i];
-        reloads[i] = source_reloads[i];
-    }
-} /* WaveOut_CopyPairs：两个数组按相同下标区间复制。 */
+                       uint32_t count); /* 成对复制不重叠的SRAM区间，支持半字对齐源。 */
 
 uint32_t WaveOut_Init(void); /* 返回 TIM6 计数频率。 */
 bool WaveOut_Start(uint32_t *codes, uint16_t *reloads, uint32_t count,

@@ -8,7 +8,7 @@
 static uint32_t *output_codes;
 static uint16_t *output_reloads;
 static uint32_t half_size, buffer_size, timer_hz;
-#define PUBLISH_RESERVE_CYCLES (16U * WAVE_OUT_HALF_POINTS) /* 复制一对半区、发布索引和中断退出的余量。 */
+#define PUBLISH_RESERVE_CYCLES (8U * WAVE_OUT_HALF_POINTS + 1024U) /* 复制一对半区、发布索引和中断退出的余量。 */
 static WaveOutRefill fill_callback;
 static WaveOutRefillResult finish_callback;
 static uint32_t candidate_codes[WAVE_OUT_HALF_POINTS];
@@ -126,9 +126,12 @@ static bool GetWindow(uint32_t half, uint32_t *ticks)
     /* 每次读取用 DAC 流夹住 ARR 流，跳过跨触发或跨循环装载的快照。
      * DAC 中断可能先于 ARR 流越过半区边界，有界重读后再判断。 */
     for (unsigned attempt = 0; attempt < 4U; ++attempt) {
-        codes_left = __HAL_DMA_GET_COUNTER(codes_dma);
+        uint32_t before = __HAL_DMA_GET_COUNTER(codes_dma);
         arr_left = __HAL_DMA_GET_COUNTER(arr_dma);
-        if (!codes_left || !arr_left || codes_left != __HAL_DMA_GET_COUNTER(codes_dma)) continue;
+        codes_left = __HAL_DMA_GET_COUNTER(codes_dma);
+        /* 允许读取期间正常推进一项，使用较新的进度保守计算窗口。
+         * 循环重装或超过一项时重新取样。 */
+        if (!codes_left || !arr_left || codes_left>before || before-codes_left>1U) continue;
         uint32_t gap = codes_left > arr_left ? codes_left-arr_left : arr_left-codes_left;
         if (gap > 1U && gap < buffer_size-1U) {
             ++mismatches;
@@ -164,6 +167,7 @@ static void RefillHalf(uint32_t half)
     uint32_t start = DWT->CYCCNT;
     uint32_t ticks;
     if (!GetWindow(half, &ticks)) {
+        ++stats.window_misses;
         ++stats.late_count;
         return;
     }
@@ -173,17 +177,24 @@ static void RefillHalf(uint32_t half)
     /* 截止时间来自重填开始时的播放位置，禁止将过期结果转交给另一半区。 */
     bool safe = GetWindow(half, NULL);
     uint32_t elapsed = DWT->CYCCNT-start;
+    if (elapsed>stats.max_render_cycles) stats.max_render_cycles=elapsed;
+    stats.last_window_cycles=(uint32_t)((uint64_t)ticks*SystemCoreClock/timer_hz);
     if (!safe || (uint64_t)(elapsed+PUBLISH_RESERVE_CYCLES)*timer_hz >=
                  (uint64_t)ticks*SystemCoreClock) {
         finish_callback(half, false);
         uint32_t cycles = DWT->CYCCNT-start;
         if (cycles > stats.max_fill_cycles) stats.max_fill_cycles = cycles;
+        ++stats.deadline_misses;
         ++stats.late_count;
         return;
     }
     uint32_t offset = half*half_size;
+    uint32_t copy_start=DWT->CYCCNT;
     WaveOut_CopyPairs(output_codes+offset, output_reloads+offset,
                       candidate_codes, candidate_reloads, half_size);
+    uint32_t copy_cycles=DWT->CYCCNT-copy_start;
+    if (copy_cycles>stats.max_copy_cycles) stats.max_copy_cycles=copy_cycles;
+    if (copy_cycles>PUBLISH_RESERVE_CYCLES) ++stats.copy_overruns;
     __DMB();
     half_ticks[half] = candidate_ticks;
     finish_callback(half, true);
